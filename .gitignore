@@ -9,10 +9,14 @@ __pycache__/
 venv/
 # Local dev-only lint tools (tools/lint.sh)
 .venv-dev/
+.venv-yt/
 node_modules/
 build/
 dist/
 *.egg-info/
+.env
+client_secret.json
+youtube_subs_out/
 
 # macOS Finder metadata
 .DS_Store
