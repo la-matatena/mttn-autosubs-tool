@@ -22,9 +22,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import Any
 import urllib.request
 
@@ -116,6 +119,16 @@ def load_dotenv_file(env_path: Path) -> None:
 def _yt_dlp_bin() -> str:
   candidate = str(Path(sys.executable).parent / "yt-dlp")
   return candidate if Path(candidate).is_file() else "yt-dlp"
+
+
+def _node_bin() -> str:
+  found = shutil.which("node")
+  if found:
+    return found
+  for candidate in ("/opt/homebrew/bin/node", "/usr/local/bin/node"):
+    if Path(candidate).is_file():
+      return candidate
+  return "node"
 
 
 def get_youtube_service(client_secrets: Path, token_path: Path) -> Any:
@@ -233,7 +246,9 @@ def download_audio_only(video_id: str, tmp_dir: Path) -> Path:
   cmd = [
       _yt_dlp_bin(),
       "--js-runtimes",
-      "node:/usr/local/bin/node",
+      f"node:{_node_bin()}",
+      "--remote-components",
+      "ejs:github",
       "-f",
       "bestaudio/best",
       "--no-playlist",
@@ -282,23 +297,49 @@ def _call_n8n_gemini_bilingual(
   return list(data["data"]["es"]), list(data["data"]["en"])
 
 
+_GEMINI_LOCK = threading.Lock()
+_GEMINI_LAST_CALL = 0.0
+_GEMINI_MIN_INTERVAL = 4.2
+_EXHAUSTED_GEMINI_MODELS: set[str] = set()
+
+
+def _throttle_gemini() -> None:
+  global _GEMINI_LAST_CALL
+  with _GEMINI_LOCK:
+    now = time.monotonic()
+    wait = _GEMINI_MIN_INTERVAL - (now - _GEMINI_LAST_CALL)
+    if wait > 0:
+      time.sleep(wait)
+    _GEMINI_LAST_CALL = time.monotonic()
+
+
+def _parse_retry_delay(msg: str, default: float = 15.0) -> float:
+  m = re.search(r"retry in (\d+(?:\.\d+)?)s", msg, re.IGNORECASE)
+  if m:
+    return min(float(m.group(1)) + 2.0, 70.0)
+  return default
+
+
 def _call_direct_gemini_bilingual(
     client: Any,
     model_name: str,
     system_prompt: str,
     user_prompt: str,
 ) -> tuple[list[str], list[str]]:
-  import time
   from google.genai import types
 
   candidates = [model_name]
-  for fb in ("gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"):
+  for fb in ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite"):
     if fb not in candidates:
       candidates.append(fb)
 
   last_exc: Exception | None = None
   for candidate in candidates:
-    for attempt in range(2):
+    if candidate in _EXHAUSTED_GEMINI_MODELS:
+      continue
+    max_attempts = 4
+    for attempt in range(max_attempts):
+      _throttle_gemini()
       try:
         resp = client.models.generate_content(
             model=candidate,
@@ -321,9 +362,32 @@ def _call_direct_gemini_bilingual(
       except Exception as exc:
         last_exc = exc
         msg = str(exc)
-        if ("503" in msg or "429" in msg) and attempt == 0:
-          time.sleep(3)
+        err_name = type(exc).__name__
+        if "PerDay" in msg:
+          _EXHAUSTED_GEMINI_MODELS.add(candidate)
+          print(f"  [Gemini] {candidate} hit daily quota; trying next model.")
+          break
+        retryable = (
+            "429" in msg
+            or "503" in msg
+            or "500" in msg
+            or "timeout" in msg.lower()
+            or "Timeout" in err_name
+            or "JSONDecodeError" in err_name
+        )
+        if retryable and attempt < max_attempts - 1:
+          delay = (
+              _parse_retry_delay(msg, default=15.0 * (attempt + 1))
+              if "429" in msg
+              else 4.0 * (attempt + 1)
+          )
+          print(
+              f"  [Gemini] {candidate} ({err_name}) retry {attempt + 1} "
+              f"in {delay:.0f}s..."
+          )
+          time.sleep(delay)
           continue
+        print(f"  [Gemini] {candidate} failed ({err_name}: {msg[:120]})")
         break
   assert last_exc is not None
   raise last_exc
@@ -337,8 +401,8 @@ def polish_and_translate_srt(
     gemini_client: Any = None,
     gemini_model: str = "gemini-3.5-flash-lite",
     n8n_webhook: str = "",
-    chunk_size: int = 25,
-    max_workers: int = 4,
+    chunk_size: int = 30,
+    max_workers: int = 2,
 ) -> tuple[str, str]:
   """Polishes Spanish cues and translates to English in one concurrent pass."""
   cues = parse_srt(raw_srt)
@@ -516,7 +580,7 @@ def main() -> int:
 
       gemini_client = genai.Client(
           api_key=api_key,
-          http_options=types.HttpOptions(timeout=60000),
+          http_options=types.HttpOptions(timeout=120000),
       )
     else:
       n8n_webhook = args.n8n_gemini_webhook
