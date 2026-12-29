@@ -596,11 +596,20 @@ def main() -> int:
     else:
       n8n_webhook = args.n8n_gemini_webhook
 
-  videos = (
-      fetch_channel_videos_api(yt, args.channel_id)
-      if yt is not None
-      else fetch_channel_videos_ytdlp(args.channel_id)
-  )
+  if yt is not None and not args.transcribe_only:
+    try:
+      videos = fetch_channel_videos_api(yt, args.channel_id)
+    except Exception as exc:
+      if is_quota_exceeded_error(exc):
+        print(
+            "YouTube API quota exceeded during listing; falling back to "
+            "yt-dlp channel discovery."
+        )
+        videos = fetch_channel_videos_ytdlp(args.channel_id)
+      else:
+        raise
+  else:
+    videos = fetch_channel_videos_ytdlp(args.channel_id)
   if args.video_id:
     videos = [v for v in videos if v["id"] == args.video_id]
 
