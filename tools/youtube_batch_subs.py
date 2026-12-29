@@ -256,13 +256,19 @@ def download_audio_only(video_id: str, tmp_dir: Path) -> Path:
       out_tpl,
       url,
   ]
-  proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-  if proc.returncode != 0:
-    raise RuntimeError(f"yt-dlp failed for {video_id}: {proc.stderr.strip()}")
-  matches = sorted(tmp_dir.glob(f"{video_id}.*"))
-  if not matches:
-    raise RuntimeError(f"yt-dlp produced no audio file for {video_id}")
-  return matches[0]
+  last_err = ""
+  for attempt in range(2):
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode == 0:
+      matches = sorted(tmp_dir.glob(f"{video_id}.*"))
+      if matches:
+        return matches[0]
+      last_err = f"yt-dlp produced no audio file for {video_id}"
+    else:
+      last_err = f"yt-dlp failed for {video_id}: {proc.stderr.strip()}"
+    if attempt == 0:
+      time.sleep(3)
+  raise RuntimeError(last_err)
 
 
 def _call_n8n_gemini_bilingual(
@@ -543,6 +549,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
   p.add_argument("--dry-run", action="store_true")
   p.add_argument("--no-upload", action="store_true")
   p.add_argument("--skip-gemini", action="store_true")
+  p.add_argument(
+      "--transcribe-only",
+      action="store_true",
+      help="Only download audio and save Whisper .raw.es.srt (skip Gemini & upload)",
+  )
   p.add_argument("--draft", action="store_true", help="Upload as draft")
   return p
 
@@ -572,7 +583,7 @@ def main() -> int:
 
   gemini_client = None
   n8n_webhook = ""
-  if not args.skip_gemini and not args.dry_run:
+  if not args.skip_gemini and not args.transcribe_only and not args.dry_run:
     api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     if api_key:
       from google import genai
@@ -639,13 +650,17 @@ def main() -> int:
     print(f"\n[{idx}/{len(videos)}] {vid} — {v['title']}")
     existing = (
         set(v_state.get("uploaded_langs", []))
-        if (yt is None or quota_hit)
+        if (yt is None or quota_hit or args.transcribe_only)
         else get_existing_manual_caption_langs(yt, vid)
     )
     need_es = "es" not in existing
     need_en = "en" not in existing
     if not need_es and not need_en:
       print("  Already has manual ES and EN captions. Skipping.")
+      continue
+
+    if args.transcribe_only and (raw_es_srt.is_file() or (es_srt.is_file() and en_srt.is_file())):
+      print("  Already transcribed locally. Skipping.")
       continue
 
     if not es_srt.is_file() or not en_srt.is_file():
@@ -672,6 +687,12 @@ def main() -> int:
             v_state["error"] = "transcription_failed"
             save_state(state_path, state)
             continue
+          v_state.pop("error", None)
+          v_state["raw_es_srt"] = str(raw_es_srt)
+          save_state(state_path, state)
+
+      if args.transcribe_only:
+        continue
 
       raw_text = raw_es_srt.read_text(encoding="utf-8")
       if not args.skip_gemini and (not es_srt.is_file() or (need_en and not en_srt.is_file())):
