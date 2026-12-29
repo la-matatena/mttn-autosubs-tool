@@ -448,15 +448,13 @@ def polish_and_translate_srt(
       raise RuntimeError("No Gemini backend configured")
 
     if len(es_texts) != len(batch) or len(en_texts) != len(batch):
-      if len(batch) > 5:
+      if len(batch) > 1:
         mid = len(batch) // 2
         es1, en1 = _run_batch(batch[:mid])
         es2, en2 = _run_batch(batch[mid:])
         return es1 + es2, en1 + en2
-      raise ValueError(
-          f"Gemini returned {len(es_texts)} es / {len(en_texts)} en "
-          f"for batch of {len(batch)}"
-      )
+      es_texts = [es_texts[0]] if es_texts else [batch[0].text]
+      en_texts = [en_texts[0]] if en_texts else [batch[0].text]
     es_out = [
         SrtCue(o.index, o.timing, str(t).strip() or o.text)
         for o, t in zip(batch, es_texts)
