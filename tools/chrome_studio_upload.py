@@ -143,10 +143,27 @@ def upload_spanish(page: Page, srt_path: Path) -> None:
     cont_btn.click()
   fc_info.value.set_files(str(srt_path.resolve()))
 
-  # Wait for Spanish row to show Draft (or exist)
-  time.sleep(2.5)
+  # Wait up to 8s for a Spanish row to appear in Translations table
   sp_btn = page.get_by_role("button", name=re.compile(r"^Spanish\b")).first
-  sp_btn.wait_for(state="visible", timeout=20000)
+  try:
+    sp_btn.wait_for(state="visible", timeout=8000)
+  except Exception:
+    # Some videos upload directly to Video language (no separate Spanish row).
+    # Verify via Edit subtitles whether a Publish click is needed.
+    edit_btn = page.get_by_role("button", name="Edit subtitles").first
+    if edit_btn.is_visible():
+      edit_btn.click()
+      time.sleep(2.0)
+      pub_btn = page.get_by_role("button", name="Publish", exact=True).last
+      if pub_btn.is_visible() and pub_btn.is_enabled():
+        pub_btn.click()
+        time.sleep(2.0)
+      else:
+        close_btn = page.get_by_role("button", name="Close", exact=True).last
+        if close_btn.is_visible():
+          close_btn.click()
+    return
+
   sp_btn.click()
 
   opts_btn = page.get_by_role("button", name="Show subtitle options").first
@@ -189,46 +206,58 @@ def upload_translation_lang(
     opt.wait_for(state="visible", timeout=15000)
     opt.click()
 
-  # Inside "<Lang> details" modal, click the "Add" button for Manual subtitles
+  # Inside "<Lang> details" modal, check if Manual subtitles are already Published
   dialog = page.get_by_role("dialog").last
   dialog.wait_for(state="visible", timeout=15000)
-  # Wait briefly for Media table to render
   time.sleep(1.0)
-  # The Add subtitles button has accessible description/label containing "Add subtitles"
-  add_sub_btn = dialog.locator(
-      'button[aria-label="Add subtitles"], '
-      '[aria-label*="Add subtitles"] button, '
-      '[aria-describedby] button'
-  )
-  clicked = False
-  # Prefer clicking the Add button inside the Subtitles media row via JS check
-  clicked = page.evaluate("""
+  action = page.evaluate("""
   () => {
     const dialogs = document.querySelectorAll('[role="dialog"]');
     const dlg = dialogs[dialogs.length - 1];
-    if (!dlg) return false;
-    const buttons = Array.from(dlg.querySelectorAll('button'));
-    for (const b of buttons) {
-      const txt = (b.innerText || '').trim();
-      const aria = (b.getAttribute('aria-label') || '').trim();
-      const parentDesc = (b.parentElement?.getAttribute('aria-label') || b.parentElement?.innerText || '').trim();
-      if (aria.toLowerCase().includes('add subtitles')) { b.click(); return true; }
-      if (txt === 'Add') {
-        // Check if this button is in the Manual subtitles row
-        let p = b.parentElement;
-        for (let i = 0; i < 6 && p; i++) {
-          if ((p.innerText || '').includes('Manual subtitles')) { b.click(); return true; }
-          p = p.parentElement;
+    if (!dlg) return 'missing';
+    // Check if Manual subtitles row already has Published status
+    const walker = document.createTreeWalker(dlg, NodeFilter.SHOW_ELEMENT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const txt = (node.innerText || '').trim();
+      if (txt.includes('Manual subtitles') && txt.length < 250) {
+        if (txt.includes('Published')) return 'already_published';
+        const addBtn = node.querySelector('button[aria-label*="Add subtitles"], button');
+        if (addBtn && (addBtn.innerText || '').trim() === 'Add') {
+          addBtn.click();
+          return 'clicked_add';
         }
       }
     }
-    return false;
+    const buttons = Array.from(dlg.querySelectorAll('button'));
+    for (const b of buttons) {
+      const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+      if (aria.includes('add subtitles')) { b.click(); return 'clicked_add'; }
+    }
+    return 'not_found';
   }
   """)
-  if not clicked:
-    # Fallback: last "Add" button in Media table (Thumbnail=0, Audio=1, Subtitles=2)
-    add_btns = dialog.get_by_role("button", name="Add")
-    add_btns.last.click()
+  if action == "already_published":
+    print(f"  [Studio] {lang_code} already published inside details modal — skipping.")
+    cancel_btn = dialog.get_by_role("button", name="Cancel", exact=True)
+    if cancel_btn.is_visible():
+      cancel_btn.click()
+      time.sleep(1.0)
+    return
+  if action != "clicked_add":
+    # Only click Add subtitles if explicitly present (never click Thumbnail/Audio!)
+    add_sub = dialog.locator('[aria-label*="Add subtitles"] button, button[aria-label*="Add subtitles"]').first
+    if add_sub.is_visible():
+      add_sub.click()
+    else:
+      # Fallback: if there is a Show subtitle options button, subtitles exist
+      if dialog.get_by_role("button", name="Show subtitle options").count() > 0:
+        cancel_btn = dialog.get_by_role("button", name="Cancel", exact=True)
+        if cancel_btn.is_visible():
+          cancel_btn.click()
+          time.sleep(1.0)
+        return
+      dialog.get_by_role("button", name="Add").last.click()
 
   # Wait for Subtitles editor modal to finish loading "Upload file"
   upload_file_btn = page.get_by_role(
@@ -325,8 +354,14 @@ def main() -> int:
   with sync_playwright() as p:
     browser = p.chromium.connect_over_cdp(args.cdp_url)
     ctx = browser.contexts[0]
+    def _accept_dialog(d):
+      try:
+        d.accept()
+      except Exception:
+        pass
+
     page = ctx.new_page()
-    page.on("dialog", lambda d: d.accept())
+    page.on("dialog", _accept_dialog)
     try:
       while True:
         state = load_state(state_path)
