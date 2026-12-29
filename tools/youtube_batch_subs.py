@@ -376,7 +376,9 @@ def _call_direct_gemini_bilingual(
         retryable = (
             "429" in msg
             or "503" in msg
+            or "504" in msg
             or "500" in msg
+            or "DEADLINE_EXCEEDED" in msg
             or "timeout" in msg.lower()
             or "Timeout" in err_name
             or "JSONDecodeError" in err_name
