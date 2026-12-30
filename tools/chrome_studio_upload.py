@@ -283,6 +283,31 @@ def upload_translation_lang(
   time.sleep(2.5)
 
 
+def ensure_video_language_set(page: Page) -> None:
+  """If an older video has no video language set yet, set it to Spanish (Latin America)."""
+  set_lang_btn = page.get_by_role("button", name=re.compile(r"Set language"))
+  try:
+    if set_lang_btn.count() > 0 and set_lang_btn.first.is_visible():
+      print("  [Studio] Setting video language to Spanish (Latin America)...")
+      set_lang_btn.first.click()
+      opt = page.get_by_role("option", name="Spanish (Latin America)", exact=True)
+      opt.wait_for(state="visible", timeout=15000)
+      opt.click()
+      confirm_btn = page.get_by_role("button", name="Confirm", exact=True)
+      confirm_btn.wait_for(state="visible", timeout=10000)
+      for _ in range(20):
+        if confirm_btn.is_enabled():
+          break
+        time.sleep(0.25)
+      confirm_btn.click()
+      page.get_by_role("button", name="Upload manual").wait_for(
+          state="visible", timeout=20000
+      )
+      time.sleep(1.5)
+  except Exception as exc:
+    print(f"  [Studio] Note during set-language check: {exc}")
+
+
 def process_video(
     page: Page,
     vid: str,
@@ -306,6 +331,7 @@ def process_video(
       state="visible", timeout=30000
   )
   time.sleep(1.5)
+  ensure_video_language_set(page)
 
   uploaded_now = 0
   for lang in todo:
